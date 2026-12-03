@@ -346,6 +346,9 @@ run core-app sh -c "$PY tools/build.py tests/core_app --host && \
 # SysEx between the computer and an app (APP_SYSEX, plat_sysex_send) in the host simulator: tests/sysex_app
 run sysex-app sh -c "$PY tools/build.py tests/sysex_app --host && \
     tests/sysex_app/build/host/sxtest_host tests/sysex_app/tests/sysex.txt tests/sysex_app/build/host"
+# the host simulator's WebSocket server (--ws, host/ws_host.c): a page as its USB computer, MIDI both ways, SysEx,
+# the page's hands on the panel (tests/host_ws_test.py)
+run host-ws "$PY" tests/host_ws_test.py template/build/host/template_host tests/sysex_app/build/host/sxtest_host "$OUT/host_ws"
 # the dim lights at any brightness (APP_DIM_LEVELS, plat_dim_ns) in the host simulator: tests/dim_app
 run dim-app sh -c "$PY tools/build.py tests/dim_app --host && \
     tests/dim_app/build/host/dimtest_host tests/dim_app/tests/dim.txt tests/dim_app/build/host"

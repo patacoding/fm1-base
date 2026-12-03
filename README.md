@@ -327,6 +327,22 @@ reader (over SysEx) work as in the browser emulator. Saved objects and the data 
 state. There is no radio, no USB host and no environment (`getenv` returns nothing). `tests/rfm1_test.mjs FILE`
 drives a file as a host app does.
 
+## A WebSocket server in the host simulator
+
+The host simulator can serve the FM-1 as a MIDI port on the network: a page opens a WebSocket, plays the simulated
+FM-1 as if it were a computer on its USB port, and hears the FM-1's own MIDI. It is how a synth page on a phone or a
+laptop can be developed against the firmware before the FM-1 arrives (the server listens on every interface by
+default; plain `ws://`, no TLS; a page on HTTPS needs Chrome 147+/Firefox 154+ and its Local Network Access
+permission, requested from a user gesture). A page can also play the simulated panel's keys and encoders, so one tab plays the FM-1 while
+another runs the synth. The app needs no WebSocket code: its MIDI is its USB MIDI.
+
+    tools/build.py APP_DIR --host
+    APP_DIR/build/host/NAME_host --ws 8765 [SCRIPT|- [OUTDIR]]     # Ctrl-C ends the run
+
+The wire, the panel messages, the limits, and the plan for the FM-1's own server are in
+[docs/WS.md](docs/WS.md): a small server over lwIP with one page and a few KiB of buffers, not JieLi's whole
+WebSocket stack; a Wi-Fi firmware, so Bluetooth is off (fm1-base refuses both radios), with USB MIDI still there.
+
 ## firmware.json: your firmware in hubs
 
 Every build writes `firmware.json`, a description of the firmware for the places that list and install FM-1

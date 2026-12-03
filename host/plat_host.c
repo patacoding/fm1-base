@@ -6,6 +6,14 @@
  * of FoMni-1's.) Built by tools/build.py APP_DIR --host into APP_DIR/build/host/NAME_host.
  *
  *   NAME_host SCRIPT [OUTDIR]
+ *   NAME_host --ws PORT [SCRIPT|- [OUTDIR]]
+ *
+ * --ws: the simulator live, with a WebSocket server (host/ws_host.c): a page plays the FM-1's MIDI as if it were a
+ * computer on its USB port, and hears the FM-1's own MIDI; a SCRIPT, if given, runs first (the boot's waits and
+ * checks), then the app runs in real time until Ctrl-C. The page may also drive the simulated panel ({"t":"key"...}):
+ * one browser tab plays it while another runs a synth. It listens on every interface (FM1B_WS_BIND=127.0.0.1 to keep
+ * it local; anyone who can reach the port can play the panel). No TLS: an HTTPS page reaches a private/loopback IP
+ * through Local Network Access (Chrome 147+/Firefox 154+), from a user gesture.
  *
  * Script, one command per line (# comments):
  *   wait MS                      run the device for MS milliseconds
@@ -375,6 +383,11 @@ uint32_t plat_midi_out_room(uint32_t to)
 }
 static uint32_t usb_links;                      /* plat_midi_out_link: one USB connection, all run long */
 uint32_t plat_midi_out_link(void) { return usb_links; }
+#ifndef PLAT_WEB
+static void ws_midi_out(uint32_t pkt);          /* host/ws_host.c: the pages, if any */
+static void ws_sysex_keep(const uint8_t *p, uint32_t n);
+static int ws_live(int port);
+#endif
 /* the USB MIDI host (plat_usb_host): a device on the port, as the script plugs it ("usbh plug NAME [in|out|nomidi]",
  * "usbh unplug"), its MIDI in ("usbh midi B0 B1 B2"), what the FM-1 sends it (expect_out USBH; expect usbh_out,
  * usbh_clocks). As felucca-bsp's host: boot is a device; the mode changes at the platform's next look; a device
@@ -584,7 +597,13 @@ int plat_midi_in(uint32_t *pkt, int *port)       /* the script's "midi" (BLE-DEV
 }
 void plat_midi_send(uint32_t pkt, uint32_t to)
 {
+#ifndef PLAT_WEB
+    uint32_t ws_to;
+#endif
     to &= usbh_to_usb() | ble_listening();        /* as the device: nothing queues for a link not there */
+#ifndef PLAT_WEB
+    ws_to = to & TO_USB;                          /* (before a USB host takes the port) */
+#endif
     if (!to)
         return;
     if ((to & TO_USB) && usbh_port()) {         /* (the host's device, no computer: tagged in the out log) */
@@ -601,6 +620,10 @@ void plat_midi_send(uint32_t pkt, uint32_t to)
         out_pkt[n_out] = pkt;
         out_to[n_out++] = to;
     }
+#ifndef PLAT_WEB
+    if (ws_to && !usbh_port())                    /* a page is a computer: not while the port is a USB host */
+        ws_midi_out(pkt);                          /* (clocks too: before the early return below) */
+#endif
     if (((pkt >> 8) & 0xFF) == 0xF8) {
         clock_out_count++;
         return;
@@ -1179,6 +1202,9 @@ static uint32_t hsx_n, hsx_lost;
 static FILE *hsx_log;
 static void hsx_keep(const uint8_t *p, uint32_t n)
 {
+#ifndef PLAT_WEB
+    ws_sysex_keep(p, n);                            /* whole frames, to the pages, as they go out */
+#endif
     if (hsx_log)
         fwrite(p, 1, n, hsx_log);
     if (n <= HSX_KEEP - hsx_n) {
@@ -3090,14 +3116,13 @@ static uint32_t hsx_hex(const char *h, uint8_t *raw, uint32_t max)
 /* "sysex": the frame as felucca-bsp's usb.c collects one (whole, 7-bit, HOST_SX_MAX at most between F0 and F7) and the
  * main loop offers it (device/main_fm1.c: to the app after the platform's own) */
 #define HOST_SX_MAX 640u
-static int hsx_in(const char *hex)
+/* a frame's bytes (F0 .. F7): 0 taken or dropped as the device does, -1 not a frame (the script says so; a page's
+ * frame is ignored) */
+static int hsx_frame(const uint8_t *raw, uint32_t n)
 {
-    static uint8_t raw[8192];
-    uint32_t n = hsx_hex(hex, raw, sizeof raw), i, ok;
-    if (n < 2u || raw[0] != 0xF0u || raw[n - 1u] != 0xF7u) {
-        printf("FAIL sysex: not a frame (F0 .. F7, hex)\n");
-        return 1;
-    }
+    uint32_t i, ok;
+    if (n < 2u || raw[0] != 0xF0u || raw[n - 1u] != 0xF7u)
+        return -1;
     for (i = 1, ok = 1; i + 1u < n; i++)
         ok &= raw[i] < 0x80u;
     if (!hsx_session)
@@ -3119,6 +3144,20 @@ static int hsx_in(const char *hex)
 #endif
     return 0;
 }
+static int hsx_in(const char *hex)
+{
+    static uint8_t raw[8192];
+    uint32_t n = hsx_hex(hex, raw, sizeof raw);
+    if (n < 2u || raw[0] != 0xF0u || raw[n - 1u] != 0xF7u) {
+        printf("FAIL sysex: not a frame (F0 .. F7, hex)\n");
+        return 1;
+    }
+    (void)hsx_frame(raw, n);
+    return 0;
+}
+#ifndef PLAT_WEB
+#include "ws_host.c"                              /* the WebSocket server ("--ws"): a page as a USB computer */
+#endif
 static int hsx_frame_at(uint32_t at)              /* the length of the frame sent at hsx_out[at] (to its F7; one cut
                                                    * short, to the next F0) */
 {
@@ -3158,23 +3197,45 @@ static void hsx_print(void)
 
 int main(int argc, char **argv)
 {
-    FILE *sc;
+    FILE *sc = NULL;
     static char line[20000];
     char out[400];
-    const char *dir = argc > 2 ? argv[2] : ".";
-    int lineno = 0, fails = 0;
-    plat_host_dir = dir;
+    const char *dir = ".";
+    const char *script = NULL;
+    int lineno = 0, fails = 0, ws_port = 0;
     if (argc < 2) {
-        fprintf(stderr, "usage: %s SCRIPT [OUTDIR]%s\n", argv[0], FM1B_MIRROR || FM1B_COMPANION ? " | --serve [OUTDIR]" : "");
+        fprintf(stderr, "usage: %s SCRIPT [OUTDIR] | --ws PORT [SCRIPT [OUTDIR]]%s\n", argv[0],
+                FM1B_MIRROR || FM1B_COMPANION ? " | --serve [OUTDIR]" : "");
         return 2;
     }
+    if (!strcmp(argv[1], "--ws")) {
+        if (argc < 3) {
+            fprintf(stderr, "usage: %s --ws PORT [SCRIPT|- [OUTDIR]]\n", argv[0]);
+            return 2;
+        }
+        ws_port = atoi(argv[2]);
+        if (ws_port < 1 || ws_port > 65535) {
+            fprintf(stderr, "--ws: a port, 1..65535 (not %s)\n", argv[2]);
+            return 2;
+        }
+        if (argc > 3 && strcmp(argv[3], "-"))   /* "-": no script, only the live run */
+            script = argv[3];
+        if (argc > 4)
+            dir = argv[4];
+    } else if (!strcmp(argv[1], "--serve")) {
+        dir = argc > 2 ? argv[2] : ".";
+    } else {
+        script = argv[1];
+        dir = argc > 2 ? argv[2] : ".";
+    }
+    plat_host_dir = dir;
     if (getenv("FM1B_FLASH") && getenv("FM1B_FLASH")[0]) {   /* a power-on with that flash (a 1 MiB image) */
         uint32_t k;
         if (himg_load(getenv("FM1B_FLASH"), &k)) {
             fprintf(stderr, "FM1B_FLASH %s: no 1 MiB image there\n", getenv("FM1B_FLASH"));
             return 2;
         }
-        if (strcmp(argv[1], "--serve"))            /* (--serve: stdout is the tool's) */
+        if (strcmp(argv[1], "--serve") && strcmp(argv[1], "--ws"))   /* (--serve: stdout is the tool's) */
             printf("  ok   power-on with the flash of %s (%u store objects)\n", getenv("FM1B_FLASH"), (unsigned)k);
     }
 #if FM1B_MIRROR || FM1B_COMPANION
@@ -3185,10 +3246,12 @@ int main(int argc, char **argv)
         return serve(dir);
     }
 #endif
-    sc = fopen(argv[1], "r");
-    if (!sc) {
-        perror(argv[1]);
-        return 2;
+    if (script) {
+        sc = fopen(script, "r");
+        if (!sc) {
+            perror(script);
+            return 2;
+        }
     }
     snprintf(out, sizeof out, "%s/midi_out.txt", dir);
     midi_log = fopen(out, "w");
@@ -3202,7 +3265,7 @@ int main(int argc, char **argv)
         static const uint8_t HELLO[] = {ANN_H0, ANN_H1, ANN_H2, ANN_HELLO, ANN_VER};
         ann_frame(HELLO, sizeof HELLO, now_ms);
     }
-    while (fgets(line, sizeof line, sc)) {
+    while (sc && fgets(line, sizeof line, sc)) {
         char cmd[32] = {0}, a[256] = {0}, b[64] = {0}, c[64] = {0}, d[64] = {0};
         lineno++;
         if (line[0] == '#' || sscanf(line, "%31s %255s %63s %63s %63s", cmd, a, b, c, d) < 1)
@@ -3668,6 +3731,14 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    if (sc)
+        fclose(sc);
+#ifndef PLAT_WEB
+    if (ws_port) {                              /* the script (if any) ran; now the app runs live */
+        if (ws_live(ws_port))
+            fails++;
+    }
+#endif
     wav_close();
     if (uwav)
         wav_end(uwav, uwav_frames, FM1B_UAC_CH);
